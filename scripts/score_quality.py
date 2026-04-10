@@ -28,11 +28,9 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
-import requests
 
 # Import LLM providers
-sys.path.insert(0, str(Path(__file__).parent.parent))
-from distiller.llm_providers import create_llm_provider, LLMProvider, load_scoring_config
+from distiller.llm_providers import create_llm_provider, LLMProvider, load_scoring_config, sync_config_to_env
 
 # Import BAML client for structured LLM outputs
 try:
@@ -375,24 +373,42 @@ def parse_judge_response(response: str) -> Optional[dict]:
     return None
 
 
-def score_with_llm_judge(
+def _normalize_4key_overall(normalized: dict) -> dict:
+    """Compute overall score from the 4 scoring keys consistently."""
+    keys = ['task_completion', 'tool_use', 'response_quality', 'code_quality']
+    values = [normalized[k] for k in keys if k in normalized]
+    if values:
+        normalized['overall'] = sum(values) / len(values)
+    return normalized
+
+
+async def score_with_llm_judge(
     conversation: dict,
-    provider: Optional[LLMProvider]
+    provider: Optional[LLMProvider],
+    semaphore: Optional[asyncio.Semaphore] = None,
 ) -> Optional[dict]:
     """Score a conversation using LLM-as-judge with BAML for structured outputs."""
     if provider is None:
         return None
 
+    if semaphore:
+        async with semaphore:
+            return await _score_with_llm_judge_inner(conversation, provider)
+    return await _score_with_llm_judge_inner(conversation, provider)
+
+
+async def _score_with_llm_judge_inner(
+    conversation: dict,
+    provider: LLMProvider,
+) -> Optional[dict]:
+    """Inner scoring logic."""
     formatted = format_conversation_for_judge(conversation)
 
     # Use BAML if available for guaranteed structured output
     if BAML_AVAILABLE and baml_client:
         try:
-            # Call BAML function - returns typed ConversationScore object
-            # BAML client is async, so we need to run it in the event loop
-            score = asyncio.run(baml_client.JudgeConversation(conversation=formatted))
+            score = await baml_client.JudgeConversation(conversation=formatted)
 
-            # Normalize scores to 0-1 range
             normalized = {
                 'task_completion': max(1, min(5, score.task_completion)) / 5.0,
                 'tool_use': max(1, min(5, score.tool_use)) / 5.0,
@@ -401,23 +417,16 @@ def score_with_llm_judge(
                 'reasoning': score.reasoning,
             }
 
-            # Calculate overall
-            normalized['overall'] = (
-                normalized['task_completion'] +
-                normalized['tool_use'] +
-                normalized['response_quality'] +
-                normalized['code_quality']
-            ) / 4.0
-
-            return normalized
+            return _normalize_4key_overall(normalized)
 
         except Exception as e:
-            # BAML failed, fall back to manual parsing
             print(f"BAML scoring failed: {e}, falling back to manual parsing", file=sys.stderr)
 
-    # Fallback: manual prompt + JSON parsing (legacy method)
+    # Fallback: manual prompt + JSON parsing
+    # Run synchronous provider call in executor to not block the event loop
+    loop = asyncio.get_running_loop()
     prompt = JUDGE_PROMPT.format(conversation=formatted)
-    response = call_llm_provider(prompt, provider=provider)
+    response = await loop.run_in_executor(None, lambda: call_llm_provider(prompt, provider=provider))
     if not response:
         return None
 
@@ -425,20 +434,18 @@ def score_with_llm_judge(
     if not scores:
         return None
 
-    # Normalize scores to 0-1 range
     normalized = {}
     for key in ['task_completion', 'tool_use', 'response_quality', 'code_quality']:
         if key in scores:
             try:
                 val = float(scores[key])
-                val = max(1, min(5, val))  # Clamp to 1-5
+                val = max(1, min(5, val))
                 normalized[key] = val / 5.0
             except (ValueError, TypeError):
                 pass
 
-    # Calculate overall
     if normalized:
-        normalized['overall'] = sum(normalized.values()) / len(normalized)
+        _normalize_4key_overall(normalized)
         normalized['reasoning'] = scores.get('reasoning', '')
 
     return normalized
@@ -456,22 +463,25 @@ def score_conversations(
     """
     Score all conversations and optionally filter by quality.
 
-    Args:
-        input_path: Path to cleaned conversations JSON
-        output_path: Path to write scored conversations
-        provider: LLM provider for scoring (None = heuristic only)
-        min_score: Minimum score threshold for filtering
-        verbose: Print progress
-
-    Returns:
-        Stats dict
+    Uses async concurrency for LLM scoring when a provider is configured.
     """
+    return asyncio.run(_score_conversations_async(
+        input_path, output_path, provider, min_score, verbose
+    ))
+
+
+async def _score_conversations_async(
+    input_path: Path,
+    output_path: Path,
+    provider: Optional[LLMProvider],
+    min_score: Optional[float],
+    verbose: bool,
+) -> dict:
+    """Async inner implementation of score_conversations."""
     with open(input_path, 'r') as f:
         data = json.load(f)
 
     conversations = data.get('conversations', [])
-    scored = []
-    filtered_count = 0
 
     stats = {
         'total': len(conversations),
@@ -481,28 +491,36 @@ def score_conversations(
         'score_distribution': {'0.0-0.2': 0, '0.2-0.4': 0, '0.4-0.6': 0, '0.6-0.8': 0, '0.8-1.0': 0},
     }
 
+    # Compute heuristic scores (fast, synchronous)
+    heuristics = [compute_heuristic_scores(conv) for conv in conversations]
+
+    # Compute LLM scores concurrently with bounded parallelism
+    llm_results = [None] * len(conversations)
+    if provider:
+        semaphore = asyncio.Semaphore(5)
+        tasks = [
+            score_with_llm_judge(conv, provider=provider, semaphore=semaphore)
+            for conv in conversations
+        ]
+        llm_results = await asyncio.gather(*tasks)
+        if verbose:
+            failures = sum(1 for r in llm_results if r is None)
+            print(f"LLM scoring complete: {len(conversations) - failures} succeeded, {failures} failed")
+
+    # Combine and filter
+    scored = []
     for i, conv in enumerate(conversations):
-        if verbose and (i + 1) % 10 == 0:
-            print(f"Scoring {i + 1}/{len(conversations)}...")
+        heuristic = heuristics[i]
+        llm_scores = llm_results[i]
 
-        # Compute heuristic scores
-        heuristic = compute_heuristic_scores(conv)
+        if provider and llm_scores is None:
+            stats['llm_judge_failures'] += 1
 
-        # Optionally compute LLM judge scores
-        llm_scores = None
-        if provider:
-            llm_scores = score_with_llm_judge(conv, provider=provider)
-            if llm_scores is None:
-                stats['llm_judge_failures'] += 1
-
-        # Combine scores
         if llm_scores:
-            # Average heuristic and LLM scores
             overall = (heuristic.overall() + llm_scores.get('overall', 0)) / 2
         else:
             overall = heuristic.overall()
 
-        # Build scored conversation
         scored_conv = {
             **conv,
             'quality_scores': {
@@ -512,16 +530,13 @@ def score_conversations(
             }
         }
 
-        # Filter by threshold
         if min_score is not None and overall < min_score:
-            filtered_count += 1
             stats['filtered'] += 1
             continue
 
         scored.append(scored_conv)
         stats['scored'] += 1
 
-        # Track distribution
         if overall < 0.2:
             stats['score_distribution']['0.0-0.2'] += 1
         elif overall < 0.4:
@@ -533,12 +548,11 @@ def score_conversations(
         else:
             stats['score_distribution']['0.8-1.0'] += 1
 
-    # Write output
+    # Write output (no indent for intermediates — Finding #13)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, 'w') as f:
-        json.dump({'conversations': scored}, f, indent=2)
+        json.dump({'conversations': scored}, f)
 
-    # Calculate average score
     if scored:
         avg_score = sum(c['quality_scores']['overall'] for c in scored) / len(scored)
         stats['average_score'] = round(avg_score, 3)
@@ -568,11 +582,6 @@ def main():
         help="Use LLM-as-judge scoring (configured in config/scoring.yaml)",
     )
     parser.add_argument(
-        "--no-llm-judge",
-        action="store_true",
-        help="Skip LLM scoring, use heuristics only",
-    )
-    parser.add_argument(
         "--min-score",
         type=float,
         default=0.6,
@@ -597,21 +606,10 @@ def main():
 
     # Load LLM provider from config
     provider = None
-    if args.llm_judge and not args.no_llm_judge:
+    if args.llm_judge:
         try:
-            # Load config first - this is the source of truth
             config = load_scoring_config()
-
-            # Set environment variables from config for BAML to use
-            # This ensures BAML and the fallback provider use the same settings
-            import os
-            os.environ['OPENROUTER_MODEL'] = config.get('model', 'x-ai/grok-code-fast-1')
-            openrouter_config = config.get('openrouter', {})
-            os.environ['OPENROUTER_BASE_URL'] = openrouter_config.get('base_url', 'https://openrouter.ai/api/v1')
-            os.environ['OPENROUTER_SITE_URL'] = openrouter_config.get('site_url', 'https://github.com/roach88/distiller')
-            os.environ['OPENROUTER_APP_NAME'] = openrouter_config.get('app_name', 'distiller')
-
-            # Create provider (for fallback path)
+            sync_config_to_env(config)
             provider = create_llm_provider()
 
             if args.verbose:

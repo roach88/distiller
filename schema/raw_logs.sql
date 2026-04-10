@@ -1,6 +1,6 @@
 -- Distiller: Claude Code Training Data Pipeline
 -- Database Schema for Raw Logs
--- Version: 1.0
+-- Version: 2.0
 
 -- Enable foreign key constraints
 PRAGMA foreign_keys = ON;
@@ -51,28 +51,17 @@ CREATE TABLE IF NOT EXISTS tool_calls (
 );
 
 -- ============================================================================
--- FEEDBACK_SIGNALS TABLE
--- Stores extracted feedback signals (accepted, rejected, modified, etc.)
+-- QUALITY_SCORES TABLE
+-- Stores quality scores to avoid re-scoring on incremental runs
 -- ============================================================================
-CREATE TABLE IF NOT EXISTS feedback_signals (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    turn_id INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
-    signal_type TEXT NOT NULL CHECK (signal_type IN ('accepted', 'rejected', 'modified', 'corrected')),
-    confidence REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
-    evidence JSON
-);
-
--- ============================================================================
--- TASK_COMPLETIONS TABLE
--- Stores extracted task-outcome pairs
--- ============================================================================
-CREATE TABLE IF NOT EXISTS task_completions (
+CREATE TABLE IF NOT EXISTS quality_scores (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    task_description TEXT NOT NULL,
-    outcome TEXT NOT NULL CHECK (outcome IN ('success', 'partial', 'failed', 'abandoned')),
-    turns_involved JSON,
-    extracted_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    heuristic_overall REAL,
+    llm_overall REAL,
+    combined_overall REAL,
+    scored_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(session_id)
 );
 
 -- ============================================================================
@@ -94,11 +83,5 @@ CREATE INDEX IF NOT EXISTS idx_tool_calls_turn_id ON tool_calls(turn_id);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_session_id ON tool_calls(session_id);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_tool_name ON tool_calls(tool_name);
 
--- Feedback signals indexes
-CREATE INDEX IF NOT EXISTS idx_feedback_signals_turn_id ON feedback_signals(turn_id);
-CREATE INDEX IF NOT EXISTS idx_feedback_signals_signal_type ON feedback_signals(signal_type);
-CREATE INDEX IF NOT EXISTS idx_feedback_signals_confidence ON feedback_signals(confidence);
-
--- Task completions indexes
-CREATE INDEX IF NOT EXISTS idx_task_completions_session_id ON task_completions(session_id);
-CREATE INDEX IF NOT EXISTS idx_task_completions_outcome ON task_completions(outcome);
+-- Quality scores indexes
+CREATE INDEX IF NOT EXISTS idx_quality_scores_session_id ON quality_scores(session_id);

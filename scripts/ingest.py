@@ -14,7 +14,6 @@ Usage:
 import argparse
 import json
 import os
-import re
 import sqlite3
 import sys
 from dataclasses import dataclass, field
@@ -42,17 +41,7 @@ class IngestStats:
         }
 
 
-def get_project_root() -> Path:
-    """Get the project root directory."""
-    return Path(__file__).parent.parent
-
-
-def get_db_path() -> Path:
-    """Get the database path, with environment override."""
-    env_path = os.environ.get("DISTILLER_DB_PATH")
-    if env_path:
-        return Path(env_path)
-    return get_project_root() / "data" / "raw_logs.db"
+from distiller.paths import get_db_path, get_connection
 
 
 def decode_project_path(encoded: str) -> str:
@@ -228,28 +217,17 @@ def parse_session_file(session_file: Path) -> dict:
     return session_data
 
 
-def session_exists(conn: sqlite3.Connection, session_id: str) -> bool:
-    """Check if a session already exists in the database."""
-    cursor = conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,))
-    return cursor.fetchone() is not None
-
-
 def insert_session(conn: sqlite3.Connection, session_data: dict) -> bool:
     """
-    Insert a session and its messages into the database.
+    Insert a session into the database using INSERT OR IGNORE for safe dedup.
 
     Returns:
         True if inserted, False if skipped (already exists)
     """
     session_id = session_data["session_id"]
 
-    # Check if session already exists (idempotent)
-    if session_exists(conn, session_id):
-        return False
-
-    # Insert session
-    conn.execute("""
-        INSERT INTO sessions (id, started_at, ended_at, project_path, project_name, git_branch, git_repo, exit_reason)
+    cursor = conn.execute("""
+        INSERT OR IGNORE INTO sessions (id, started_at, ended_at, project_path, project_name, git_branch, git_repo, exit_reason)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         session_id,
@@ -262,7 +240,7 @@ def insert_session(conn: sqlite3.Connection, session_data: dict) -> bool:
         None,  # exit_reason - not available in logs
     ))
 
-    return True
+    return cursor.rowcount > 0
 
 
 def insert_turns_and_tools(conn: sqlite3.Connection, session_id: str, messages: list) -> tuple[int, int]:
@@ -354,6 +332,7 @@ def ingest_session_file(conn: sqlite3.Connection, session_file: Path, stats: Ing
     """
     Ingest a single session file into the database.
 
+    Each session is wrapped in its own transaction for atomicity.
     Updates stats in place.
     """
     try:
@@ -367,19 +346,20 @@ def ingest_session_file(conn: sqlite3.Connection, session_file: Path, stats: Ing
             stats.errors.append(f"{session_file}: No messages found")
             return
 
-        # Insert session
-        inserted = insert_session(conn, session_data)
+        # Per-session transaction: insert session + turns atomically
+        with conn:
+            inserted = insert_session(conn, session_data)
 
-        if not inserted:
-            stats.sessions_skipped += 1
-            return
+            if not inserted:
+                stats.sessions_skipped += 1
+                return
 
-        # Insert turns and tool calls
-        turns, tools = insert_turns_and_tools(
-            conn,
-            session_data["session_id"],
-            session_data["messages"]
-        )
+            # Insert turns and tool calls
+            turns, tools = insert_turns_and_tools(
+                conn,
+                session_data["session_id"],
+                session_data["messages"]
+            )
 
         stats.sessions_processed += 1
         stats.turns_extracted += turns
@@ -409,12 +389,7 @@ def ingest_backfill(
     """
     stats = IngestStats()
 
-    db_path = get_db_path()
-    if not db_path.exists():
-        raise FileNotFoundError(f"Database not found: {db_path}. Run init_db.py first.")
-
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA foreign_keys = ON")
+    conn = get_connection()
 
     try:
         session_files = list(find_session_files(claude_dir, project_filter, since_timestamp))
@@ -428,8 +403,6 @@ def ingest_backfill(
                 print(f"Processing {i}/{total}...")
 
             ingest_session_file(conn, session_file, stats)
-
-        conn.commit()
 
     finally:
         conn.close()
@@ -449,16 +422,10 @@ def ingest_single_session(session_file: Path) -> IngestStats:
     """
     stats = IngestStats()
 
-    db_path = get_db_path()
-    if not db_path.exists():
-        raise FileNotFoundError(f"Database not found: {db_path}. Run init_db.py first.")
-
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA foreign_keys = ON")
+    conn = get_connection()
 
     try:
         ingest_session_file(conn, session_file, stats)
-        conn.commit()
     finally:
         conn.close()
 
@@ -480,6 +447,8 @@ def export_sessions_from_db(db_path: Path, output_path: Path, project_filter: Op
     if not db_path.exists():
         raise FileNotFoundError(f"Database not found: {db_path}")
 
+    from collections import defaultdict
+
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
 
@@ -493,31 +462,34 @@ def export_sessions_from_db(db_path: Path, output_path: Path, project_filter: Op
         else:
             cursor = conn.execute("SELECT * FROM sessions")
 
+        sessions_list = [dict(row) for row in cursor]
+        session_ids = {s["id"] for s in sessions_list}
+
+        # Bulk-fetch all turns, grouped by session_id
+        turns_by_session = defaultdict(list)
+        for row in conn.execute("SELECT * FROM turns ORDER BY session_id, turn_number"):
+            t = dict(row)
+            if t["session_id"] in session_ids:
+                turns_by_session[t["session_id"]].append(t)
+
+        # Bulk-fetch all tool_calls, grouped by session_id
+        tools_by_session = defaultdict(list)
+        for row in conn.execute("SELECT * FROM tool_calls ORDER BY session_id"):
+            tc = dict(row)
+            if tc["session_id"] in session_ids:
+                tools_by_session[tc["session_id"]].append(tc)
+
+        # Assemble
         sessions = []
-        for row in cursor:
-            session = dict(row)
-            session_id = session["id"]
-
-            # Get turns for this session
-            turn_cursor = conn.execute(
-                "SELECT * FROM turns WHERE session_id = ? ORDER BY turn_number",
-                (session_id,)
-            )
-            session["turns"] = [dict(t) for t in turn_cursor]
-
-            # Get tool calls for this session
-            tool_cursor = conn.execute(
-                "SELECT * FROM tool_calls WHERE session_id = ?",
-                (session_id,)
-            )
-            session["tool_calls"] = [dict(tc) for tc in tool_cursor]
-
+        for session in sessions_list:
+            session["turns"] = turns_by_session.get(session["id"], [])
+            session["tool_calls"] = tools_by_session.get(session["id"], [])
             sessions.append(session)
 
         # Write output
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with open(output_path, 'w') as f:
-            json.dump({"sessions": sessions}, f, indent=2, default=str)
+            json.dump({"sessions": sessions}, f, default=str)
 
         return {
             "sessions_exported": len(sessions),

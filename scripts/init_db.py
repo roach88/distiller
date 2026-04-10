@@ -11,12 +11,10 @@ Options:
 
 import argparse
 import sqlite3
+import sys
 from pathlib import Path
 
-
-def get_project_root() -> Path:
-    """Get the project root directory."""
-    return Path(__file__).parent.parent
+from distiller.paths import get_project_root, get_db_path
 
 
 def get_schema_path() -> Path:
@@ -24,9 +22,26 @@ def get_schema_path() -> Path:
     return get_project_root() / "schema" / "raw_logs.sql"
 
 
-def get_default_db_path() -> Path:
-    """Get the default database path."""
-    return get_project_root() / "data" / "raw_logs.db"
+SCHEMA_VERSION = 2  # Bump when adding migrations
+
+# Migrations keyed by target version. Each is a list of SQL statements.
+MIGRATIONS = {
+    2: [
+        # Migration v1 -> v2: Add quality_scores table, remove unused tables
+        "DROP TABLE IF EXISTS feedback_signals;",
+        "DROP TABLE IF EXISTS task_completions;",
+        """CREATE TABLE IF NOT EXISTS quality_scores (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            heuristic_overall REAL,
+            llm_overall REAL,
+            combined_overall REAL,
+            scored_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(session_id)
+        );""",
+        "CREATE INDEX IF NOT EXISTS idx_quality_scores_session_id ON quality_scores(session_id);",
+    ],
+}
 
 
 def init_database(db_path: Path) -> None:
@@ -54,6 +69,9 @@ def init_database(db_path: Path) -> None:
 
         # Execute schema
         conn.executescript(schema_sql)
+
+        # Apply migrations to reach current schema version
+        _apply_migrations(conn)
         conn.commit()
 
         # Verify tables created
@@ -63,9 +81,8 @@ def init_database(db_path: Path) -> None:
         tables = [row[0] for row in cursor.fetchall()]
 
         expected_tables = [
-            'feedback_signals',
+            'quality_scores',
             'sessions',
-            'task_completions',
             'tool_calls',
             'turns',
         ]
@@ -77,6 +94,43 @@ def init_database(db_path: Path) -> None:
         print(f"Database initialized: {db_path}")
         print(f"Tables created: {', '.join(expected_tables)}")
 
+    finally:
+        conn.close()
+
+
+def _apply_migrations(conn: sqlite3.Connection) -> int:
+    """Apply any pending migrations to bring the schema up to SCHEMA_VERSION.
+
+    Returns the number of migrations applied.
+    """
+    current = conn.execute("PRAGMA user_version").fetchone()[0]
+    applied = 0
+
+    for target_version in sorted(MIGRATIONS.keys()):
+        if current < target_version:
+            for sql in MIGRATIONS[target_version]:
+                conn.execute(sql)
+            current = target_version
+            applied += 1
+
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    return applied
+
+
+def migrate_database(db_path: Path) -> int:
+    """Run pending migrations on an existing database.
+
+    Returns the number of migrations applied.
+    """
+    if not db_path.exists():
+        raise FileNotFoundError(f"Database not found: {db_path}")
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        applied = _apply_migrations(conn)
+        conn.commit()
+        return applied
     finally:
         conn.close()
 
@@ -139,7 +193,7 @@ def main():
     )
 
     args = parser.parse_args()
-    db_path = args.db_path or get_default_db_path()
+    db_path = args.db_path or get_db_path()
 
     if args.verify:
         result = verify_database(db_path)
@@ -158,4 +212,4 @@ def main():
 
 
 if __name__ == "__main__":
-    exit(main())
+    sys.exit(main())

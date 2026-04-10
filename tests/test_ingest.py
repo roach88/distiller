@@ -6,15 +6,11 @@ from pathlib import Path
 
 import pytest
 
-import sys
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
 from scripts.ingest import (
     decode_project_path,
     extract_project_name,
     find_session_files,
     parse_session_file,
-    session_exists,
     insert_session,
     insert_turns_and_tools,
     ingest_session_file,
@@ -123,18 +119,6 @@ class TestSessionParsing:
 
 class TestDatabaseOperations:
     """Tests for database operations."""
-
-    def test_session_exists(self, initialized_db, monkeypatch):
-        """Should detect existing sessions."""
-        monkeypatch.setenv("DISTILLER_DB_PATH", str(initialized_db))
-
-        conn = sqlite3.connect(initialized_db)
-        conn.execute("INSERT INTO sessions (id, started_at) VALUES ('existing', '2025-01-01')")
-        conn.commit()
-
-        assert session_exists(conn, "existing") is True
-        assert session_exists(conn, "nonexistent") is False
-        conn.close()
 
     def test_insert_session(self, initialized_db, monkeypatch):
         """Should insert a new session."""
@@ -447,7 +431,7 @@ class TestDataIntegrity:
                         msg = obj.get("message", {})
                         if msg.get("role") and msg.get("content"):
                             expected_count += 1
-                except:
+                except Exception:
                     pass
 
         # Ingest
@@ -473,7 +457,7 @@ class TestDataIntegrity:
                             for block in content:
                                 if isinstance(block, dict) and block.get("type") == "tool_use":
                                     expected_tools += 1
-                except:
+                except Exception:
                     pass
 
         stats = ingest_single_session(temp_session_file)

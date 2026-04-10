@@ -5,13 +5,35 @@ patterns:
   # Email addresses
   email: "[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}"
 
+  # Phone numbers (US and international)
+  phone_us: "(?:\\+?1[-. ]?)?\\(?\\d{3}\\)?[-. ]?\\d{3}[-. ]?\\d{4}"
+  phone_intl: "\\+\\d{1,3}[-.]?\\d{4,14}"
+
+  # Social Security Numbers
+  ssn: "\\b\\d{3}-\\d{2}-\\d{4}\\b"
+
+  # Credit card numbers (major formats)
+  credit_card: "\\b(?:4\\d{3}|5[1-5]\\d{2}|3[47]\\d{2}|6(?:011|5\\d{2}))[-\\s]?\\d{4}[-\\s]?\\d{4}[-\\s]?\\d{4}\\b"
+
+  # IP addresses (IPv4)
+  ipv4_address: "\\b(?:(?:25[0-5]|2[0-4]\\d|[01]?\\d\\d?)\\.){3}(?:25[0-5]|2[0-4]\\d|[01]?\\d\\d?)\\b"
+
   # API keys and tokens (common formats)
   api_key: "(?i)(api[_-]?key|apikey)\\s*[:=]\\s*[\"']?[\\w-]{20,}[\"']?"
   bearer_token: "(?i)bearer\\s+[\\w-]+\\.[\\w-]+\\.[\\w-]+"
 
+  # JWT tokens
+  jwt_token: "eyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}"
+
   # AWS credentials
   aws_access_key: "AKIA[0-9A-Z]{16}"
   aws_secret_key: "(?i)aws[_-]?secret[_-]?access[_-]?key\\s*[:=]\\s*[\"']?[\\w/+=]{40}[\"']?"
+
+  # Anthropic API keys
+  anthropic_api_key: "sk-ant-[A-Za-z0-9_-]{20,}"
+
+  # OpenAI API keys
+  openai_api_key: "sk-[A-Za-z0-9]{20,}"
 
   # Generic secrets
   password: "(?i)(password|passwd|pwd)\\s*[:=]\\s*[\"']?[^\\s\"']{8,}[\"']?"
@@ -25,10 +47,21 @@ patterns:
   github_token: "gh[pousr]_[A-Za-z0-9_]{36,}"
   gitlab_token: "glpat-[\\w-]{20}"
 
+  # Database connection strings
+  db_connection_string: "(?i)(?:postgres(?:ql)?|mysql|mongodb(?:\\+srv)?|redis|mssql)://[^\\s\"'<>]+"
+
+  # Webhook URLs
+  webhook_url: "https?://hooks\\.slack\\.com/[^\\s\"'<>]+"
+
 replacements:
-  # Path normalization
-  home_dir:
+  # Path normalization — macOS home dirs
+  home_dir_mac:
     pattern: "/Users/\\w+"
+    replacement: "~"
+
+  # Path normalization — Linux home dirs
+  home_dir_linux:
+    pattern: "/home/\\w+"
     replacement: "~"
 
   # Normalize common paths
@@ -39,8 +72,19 @@ replacements:
 redaction:
   # What to replace detected PII with
   email: "[EMAIL]"
+  phone_us: "[PHONE]"
+  phone_intl: "[PHONE]"
+  ssn: "[SSN]"
+  credit_card: "[CREDIT_CARD]"
+  ipv4_address: "[IP_ADDRESS]"
   api_key: "[API_KEY]"
+  bearer_token: "[TOKEN]"
+  jwt_token: "[JWT_TOKEN]"
+  anthropic_api_key: "[API_KEY]"
+  openai_api_key: "[API_KEY]"
   password: "[PASSWORD]"
   token: "[TOKEN]"
   private_key: "[PRIVATE_KEY]"
+  db_connection_string: "[DB_CONNECTION]"
+  webhook_url: "[WEBHOOK_URL]"
   default: "[REDACTED]"

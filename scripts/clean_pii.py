@@ -15,7 +15,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import yaml
 
@@ -56,6 +56,9 @@ def compile_patterns(config: dict) -> dict:
     return compiled
 
 
+# Pre-compiled regex for collapsing excessive newlines
+_MULTI_NEWLINE_RE = re.compile(r'\n{3,}')
+
 # System noise patterns to strip
 SYSTEM_NOISE_PATTERNS = [
     # System reminders injected by Claude Code
@@ -84,13 +87,12 @@ def strip_system_noise(text: str, stats: dict) -> str:
 
     result = text
     for pattern, replacement in SYSTEM_NOISE_PATTERNS:
-        matches = pattern.findall(result)
-        if matches:
-            stats["system_noise"] = stats.get("system_noise", 0) + len(matches)
-            result = pattern.sub(replacement, result)
+        result, count = pattern.subn(replacement, result)
+        if count:
+            stats["system_noise"] = stats.get("system_noise", 0) + count
 
-    # Clean up any resulting double newlines
-    result = re.sub(r'\n{3,}', '\n\n', result)
+    # Clean up any resulting excessive newlines
+    result = _MULTI_NEWLINE_RE.sub('\n\n', result)
     return result.strip()
 
 
@@ -114,18 +116,16 @@ def redact_text(text: str, compiled: dict, stats: dict) -> str:
 
     # Apply detection patterns (secrets, PII)
     for name, pattern in compiled["patterns"].items():
-        matches = pattern.findall(result)
-        if matches:
-            stats["patterns"][name] = stats["patterns"].get(name, 0) + len(matches)
-            redaction = compiled["redaction"].get(name, compiled["redaction"].get("default", "[REDACTED]"))
-            result = pattern.sub(redaction, result)
+        redaction = compiled["redaction"].get(name, compiled["redaction"].get("default", "[REDACTED]"))
+        result, count = pattern.subn(redaction, result)
+        if count:
+            stats["patterns"][name] = stats["patterns"].get(name, 0) + count
 
     # Apply replacements (path normalization, etc.)
     for name, replacement in compiled["replacements"].items():
-        matches = replacement["pattern"].findall(result)
-        if matches:
-            stats["replacements"][name] = stats["replacements"].get(name, 0) + len(matches)
-            result = replacement["pattern"].sub(replacement["replacement"], result)
+        result, count = replacement["pattern"].subn(replacement["replacement"], result)
+        if count:
+            stats["replacements"][name] = stats["replacements"].get(name, 0) + count
 
     return result
 
@@ -188,7 +188,7 @@ def clean_conversation(conversation: dict, compiled: dict, stats: dict) -> dict:
     return cleaned
 
 
-def clean_tool_input(tool_input: any, compiled: dict, stats: dict) -> any:
+def clean_tool_input(tool_input: Any, compiled: dict, stats: dict) -> Any:
     """Recursively clean tool input, which can be dict, list, or string."""
     if tool_input is None:
         return None
@@ -253,7 +253,7 @@ def clean_conversations(
     # Write cleaned output
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, 'w') as f:
-        json.dump({"conversations": cleaned_conversations}, f, indent=2)
+        json.dump({"conversations": cleaned_conversations}, f)
 
     # Write redaction log (counts only, no actual values)
     result = {
@@ -292,8 +292,8 @@ def main():
     parser.add_argument(
         "--config",
         type=Path,
-        default=Path("/app/config/pii_patterns.yaml"),
-        help="Path to PII patterns config (default: /app/config/pii_patterns.yaml)",
+        default=Path(__file__).parent.parent / "config" / "pii_patterns.yaml",
+        help="Path to PII patterns config",
     )
     parser.add_argument(
         "--log",

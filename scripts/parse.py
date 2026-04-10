@@ -48,7 +48,7 @@ def parse_sessions(input_path: Path, output_path: Path) -> dict:
     # Write output
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, 'w') as f:
-        json.dump({"conversations": conversations}, f, indent=2)
+        json.dump({"conversations": conversations}, f)
 
     return {
         "conversations_parsed": len(conversations),

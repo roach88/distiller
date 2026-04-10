@@ -47,11 +47,7 @@ def generate_tool_call_id() -> str:
     return f"call_{uuid.uuid4().hex[:24]}"
 
 
-def convert_turn_to_messages(
-    turn: dict,
-    include_thinking: bool = False,
-    next_turn: Optional[dict] = None,
-) -> list[dict]:
+def convert_turn_to_messages(turn: dict) -> list[dict]:
     """
     Convert a single turn to ChatML message(s).
 
@@ -71,22 +67,17 @@ def convert_turn_to_messages(
             })
 
     elif role == "assistant":
-        # Handle thinking/reasoning extraction
         processed_content = content
-        if not include_thinking:
-            # Could extract <think> tags here if we want to add them
-            # For now, keep content as-is
-            pass
 
         if tool_calls:
             # Assistant message with tool calls
             formatted_tool_calls = []
-            tool_id_map = {}  # Map tool name to ID for results
+            tool_id_list = []  # Position-based mapping for results
 
             for tc in tool_calls:
                 tool_id = generate_tool_call_id()
                 tool_name = tc.get("name", "unknown")
-                tool_id_map[tool_name] = tool_id
+                tool_id_list.append(tool_id)
 
                 # Format arguments as JSON string
                 tool_input = tc.get("input", {})
@@ -115,10 +106,10 @@ def convert_turn_to_messages(
                 msg["content"] = None
             messages.append(msg)
 
-            # Add tool results as separate messages
-            for tr in tool_results:
+            # Add tool results as separate messages (match by position)
+            for idx, tr in enumerate(tool_results):
                 tool_name = tr.get("tool_name", "unknown")
-                tool_id = tool_id_map.get(tool_name, generate_tool_call_id())
+                tool_id = tool_id_list[idx] if idx < len(tool_id_list) else generate_tool_call_id()
                 output = tr.get("output", "") or tr.get("output_preview", "")  # Support both field names
 
                 messages.append({
@@ -141,7 +132,6 @@ def convert_turn_to_messages(
 def convert_conversation(
     conversation: dict,
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
-    include_thinking: bool = False,
     min_turns: int = 2,
     max_turns: Optional[int] = None,
 ) -> Optional[dict]:
@@ -169,13 +159,8 @@ def convert_conversation(
     })
 
     # Convert each turn
-    for i, turn in enumerate(turns):
-        next_turn = turns[i + 1] if i + 1 < len(turns) else None
-        turn_messages = convert_turn_to_messages(
-            turn,
-            include_thinking=include_thinking,
-            next_turn=next_turn,
-        )
+    for turn in turns:
+        turn_messages = convert_turn_to_messages(turn)
         messages.extend(turn_messages)
 
     # Validate: must have at least one user and one assistant message
@@ -213,7 +198,6 @@ def export_to_chatml(
     input_path: Path,
     output_path: Path,
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
-    include_thinking: bool = False,
     min_turns: int = 2,
     max_turns: Optional[int] = None,
     split_long_conversations: bool = True,
@@ -228,7 +212,6 @@ def export_to_chatml(
         input_path: Path to cleaned conversations JSON
         output_path: Path to write JSONL output
         system_prompt: System prompt to prepend
-        include_thinking: Whether to include <think> tags
         min_turns: Minimum turns per conversation
         max_turns: Maximum turns per conversation (None = unlimited)
         split_long_conversations: Split long conversations into chunks
@@ -304,7 +287,6 @@ def export_to_chatml(
                     chatml = convert_conversation(
                         chunk_conv,
                         system_prompt=system_prompt,
-                        include_thinking=include_thinking,
                         min_turns=min_turns,
                     )
 
@@ -320,7 +302,6 @@ def export_to_chatml(
                 chatml = convert_conversation(
                     conv,
                     system_prompt=system_prompt,
-                    include_thinking=include_thinking,
                     min_turns=min_turns,
                     max_turns=max_turns,
                 )
@@ -342,7 +323,6 @@ def export_tiered_datasets(
     output_dir: Path,
     output_prefix: str = "training",
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
-    include_thinking: bool = False,
     min_turns: int = 2,
     max_turns: Optional[int] = None,
     split_long_conversations: bool = True,
@@ -364,7 +344,6 @@ def export_tiered_datasets(
         output_dir: Directory to write tiered JSONL files
         output_prefix: Prefix for output filenames (default: "training")
         system_prompt: System prompt to prepend
-        include_thinking: Whether to include <think> tags
         min_turns: Minimum turns per conversation
         max_turns: Maximum turns per conversation
         split_long_conversations: Split long conversations into chunks
@@ -378,6 +357,11 @@ def export_tiered_datasets(
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Load data once instead of re-reading for each tier
+    with open(input_path, 'r') as f:
+        all_data = json.load(f)
+    all_conversations = all_data.get("conversations", [])
 
     # Define tiers
     tiers = [
@@ -407,19 +391,29 @@ def export_tiered_datasets(
         "total_examples": 0,
     }
 
-    # Export each tier
+    # Export each tier (data already in memory, no re-read)
     for tier in tiers:
-        tier_stats = export_to_chatml(
-            input_path=input_path,
+        # Filter conversations for this tier
+        tier_convs = []
+        for conv in all_conversations:
+            score = conv.get("quality_scores", {}).get("overall")
+            if score is None:
+                continue
+            if tier["min_score"] is not None and score < tier["min_score"]:
+                continue
+            if tier["max_score"] is not None and score >= tier["max_score"]:
+                continue
+            tier_convs.append(conv)
+
+        # Write tier file
+        tier_stats = _write_chatml_file(
+            conversations=tier_convs,
             output_path=tier["output_path"],
             system_prompt=system_prompt,
-            include_thinking=include_thinking,
             min_turns=min_turns,
             max_turns=max_turns,
             split_long_conversations=split_long_conversations,
             max_messages_per_example=max_messages_per_example,
-            min_quality_score=tier["min_score"],
-            max_quality_score=tier["max_score"],
         )
 
         combined_stats["tiers"][tier["name"]] = {
@@ -433,6 +427,58 @@ def export_tiered_datasets(
         combined_stats["total_examples"] += tier_stats["examples_output"]
 
     return combined_stats
+
+
+def _write_chatml_file(
+    conversations: list,
+    output_path: Path,
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    min_turns: int = 2,
+    max_turns: Optional[int] = None,
+    split_long_conversations: bool = True,
+    max_messages_per_example: int = 50,
+) -> dict:
+    """Write pre-filtered conversations to a ChatML JSONL file."""
+    stats = {
+        "conversations_input": len(conversations),
+        "examples_output": 0,
+        "skipped_too_short": 0,
+        "total_messages": 0,
+        "total_tool_calls": 0,
+    }
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(output_path, 'w') as f:
+        for conv in conversations:
+            turns = conv.get("turns", [])
+
+            if len(turns) < min_turns:
+                stats["skipped_too_short"] += 1
+                continue
+
+            if split_long_conversations and len(turns) > max_messages_per_example:
+                chunk_size = max_messages_per_example
+                overlap = 5
+
+                for start in range(0, len(turns), chunk_size - overlap):
+                    end = min(start + chunk_size, len(turns))
+                    chunk_conv = {**conv, "turns": turns[start:end], "id": f"{conv.get('id')}_chunk_{start}"}
+                    chatml = convert_conversation(chunk_conv, system_prompt=system_prompt, min_turns=min_turns)
+                    if chatml:
+                        f.write(json.dumps(chatml) + "\n")
+                        stats["examples_output"] += 1
+                        stats["total_messages"] += len(chatml["messages"])
+                        stats["total_tool_calls"] += sum(len(m.get("tool_calls", [])) for m in chatml["messages"])
+            else:
+                chatml = convert_conversation(conv, system_prompt=system_prompt, min_turns=min_turns, max_turns=max_turns)
+                if chatml:
+                    f.write(json.dumps(chatml) + "\n")
+                    stats["examples_output"] += 1
+                    stats["total_messages"] += len(chatml["messages"])
+                    stats["total_tool_calls"] += sum(len(m.get("tool_calls", [])) for m in chatml["messages"])
+
+    return stats
 
 
 def main():
@@ -461,11 +507,6 @@ def main():
         "--system-prompt-file",
         type=Path,
         help="File containing system prompt (overrides --system-prompt)",
-    )
-    parser.add_argument(
-        "--include-thinking",
-        action="store_true",
-        help="Include <think> tags for reasoning content",
     )
     parser.add_argument(
         "--min-turns",
@@ -514,7 +555,6 @@ def main():
             args.input,
             args.output,
             system_prompt=system_prompt,
-            include_thinking=args.include_thinking,
             min_turns=args.min_turns,
             max_turns=args.max_turns,
             split_long_conversations=not args.no_split,
