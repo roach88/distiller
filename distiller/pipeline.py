@@ -23,13 +23,14 @@ from pathlib import Path
 from typing import Optional
 
 # Import our pipeline modules
-from scripts.ingest import export_sessions_from_db, get_db_path, ingest_backfill
+from scripts.ingest import export_sessions_from_db, ingest_backfill
 from scripts.parse import parse_sessions
 from scripts.clean_pii import clean_conversations
 from scripts.score_quality import score_conversations
 from scripts.export_chatml import export_to_chatml, export_tiered_datasets
 from scripts.storage import get_storage, get_machine_id, StorageAdapter
-from distiller.llm_providers import create_llm_provider, load_scoring_config
+from distiller.paths import get_db_path, get_config_path
+from distiller.llm_providers import create_llm_provider, load_scoring_config, sync_config_to_env
 
 
 STATE_FILE = ".distiller_state.json"
@@ -97,10 +98,59 @@ def run_pipeline(
     scored_path = output_path / "scored.json"
     chatml_path = output_path / output_filename
     redaction_log_path = output_path / "redaction_log.json"
-    config_path = Path(__file__).parent / "config" / "pii_patterns.yaml"
+    config_path = get_config_path()
 
     # Track run start time
     run_start = time.time()
+    intermediate_files = [sessions_path, conversations_path, cleaned_path, scored_path, redaction_log_path]
+
+    # Set restrictive permissions on intermediate files (created later)
+    _original_umask = os.umask(0o177)  # Files created will be 0o600
+
+    try:
+        return _run_pipeline_stages(
+            output_path=output_path,
+            sessions_path=sessions_path,
+            conversations_path=conversations_path,
+            cleaned_path=cleaned_path,
+            scored_path=scored_path,
+            chatml_path=chatml_path,
+            redaction_log_path=redaction_log_path,
+            config_path=config_path,
+            state_path=state_path,
+            state=state,
+            run_start=run_start,
+            project_filter=project_filter,
+            llm_judge=llm_judge,
+            min_score=min_score,
+            incremental=incremental,
+            last_run_timestamp=last_run_timestamp,
+            storage=storage,
+            output_prefix=output_prefix,
+            output_filename=output_filename,
+            tiered_export=tiered_export,
+            high_quality_threshold=high_quality_threshold,
+            good_quality_threshold=good_quality_threshold,
+            diverse_quality_threshold=diverse_quality_threshold,
+        )
+    finally:
+        os.umask(_original_umask)
+        # Clean up intermediate files even on crash
+        for intermediate in intermediate_files:
+            if intermediate.exists():
+                intermediate.unlink()
+
+
+def _run_pipeline_stages(
+    *,
+    output_path, sessions_path, conversations_path, cleaned_path,
+    scored_path, chatml_path, redaction_log_path, config_path,
+    state_path, state, run_start,
+    project_filter, llm_judge, min_score, incremental, last_run_timestamp,
+    storage, output_prefix, output_filename,
+    tiered_export, high_quality_threshold, good_quality_threshold, diverse_quality_threshold,
+) -> dict:
+    """Inner pipeline stages, wrapped by run_pipeline for cleanup safety."""
 
     # Stage 0: Ingest new sessions from Claude Code logs (incremental)
     claude_dir = Path.home() / ".claude"
@@ -148,14 +198,8 @@ def run_pipeline(
     provider = None
     if llm_judge:
         try:
-            # Load config and set env vars for BAML
             config = load_scoring_config()
-            os.environ['OPENROUTER_MODEL'] = config.get('model', 'x-ai/grok-code-fast-1')
-            openrouter_config = config.get('openrouter', {})
-            os.environ['OPENROUTER_BASE_URL'] = openrouter_config.get('base_url', 'https://openrouter.ai/api/v1')
-            os.environ['OPENROUTER_SITE_URL'] = openrouter_config.get('site_url', 'https://github.com/roach88/distiller')
-            os.environ['OPENROUTER_APP_NAME'] = openrouter_config.get('app_name', 'distiller')
-
+            sync_config_to_env(config)
             provider = create_llm_provider()
             score_method = f"heuristic + LLM judge ({config.get('provider')})"
         except Exception as e:
@@ -224,11 +268,6 @@ def run_pipeline(
             print(f"  -> Uploaded to: {final_location}")
             # Remove local file after upload
             chatml_path.unlink()
-
-    # Clean up intermediate files
-    for intermediate in [conversations_path, cleaned_path, scored_path, redaction_log_path]:
-        if intermediate.exists():
-            intermediate.unlink()
 
     # Update state for incremental runs
     state["last_run_timestamp"] = run_start

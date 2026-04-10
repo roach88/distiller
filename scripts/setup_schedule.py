@@ -13,9 +13,11 @@ Usage:
 import argparse
 import os
 import platform
+import shlex
 import subprocess
 import sys
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 
 LAUNCHD_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
@@ -82,19 +84,22 @@ def setup_macos(
 
     venv_bin = python_path.parent
 
-    # Build extra args
+    # Build extra args (XML-escape values for plist safety)
     extra_args_lines = []
     if s3_bucket:
         extra_args_lines.append(f"        <string>--s3-bucket</string>")
-        extra_args_lines.append(f"        <string>{s3_bucket}</string>")
+        extra_args_lines.append(f"        <string>{xml_escape(s3_bucket)}</string>")
         extra_args_lines.append(f"        <string>--s3-prefix</string>")
-        extra_args_lines.append(f"        <string>{s3_prefix}</string>")
+        extra_args_lines.append(f"        <string>{xml_escape(s3_prefix)}</string>")
+
+    # launchd uses 0=Sunday, our CLI uses 1=Monday..7=Sunday
+    launchd_weekday = weekday % 7
 
     plist_content = LAUNCHD_PLIST.format(
         python_path=python_path,
         pipeline_path=pipeline_path,
         extra_args="\n".join(extra_args_lines),
-        weekday=weekday,
+        weekday=launchd_weekday,
         hour=hour,
         log_path=log_path,
         working_dir=pipeline_path.parent,
@@ -127,7 +132,7 @@ def setup_linux(
     """Set up cron on Linux."""
     extra_args = ""
     if s3_bucket:
-        extra_args = f"--s3-bucket {s3_bucket} --s3-prefix {s3_prefix}"
+        extra_args = f"--s3-bucket {shlex.quote(s3_bucket)} --s3-prefix {shlex.quote(s3_prefix)}"
 
     cron_line = get_cron_line(str(pipeline_path), str(python_path), extra_args, hour, weekday)
 
@@ -198,7 +203,7 @@ def main():
         return
 
     # Find paths
-    pipeline_path = Path(__file__).parent.parent / "pipeline.py"
+    pipeline_path = Path(__file__).parent.parent / "distiller" / "pipeline.py"
     venv_python = Path(__file__).parent.parent / ".venv" / "bin" / "python"
 
     if venv_python.exists():

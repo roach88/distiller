@@ -42,13 +42,3 @@ ollama:
 
   # Model will be pulled automatically if not present
 
-# Scoring parameters
-scoring:
-  # Temperature for LLM responses (0.0 = deterministic, 1.0 = creative)
-  temperature: 0.1
-
-  # Maximum tokens for scoring response
-  max_tokens: 500
-
-  # Timeout for scoring request (seconds)
-  timeout: 30

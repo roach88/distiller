@@ -60,7 +60,13 @@ Thumbs.db
 *.log
 logs/
 
+# Generated code
+baml_client/
+
 # BMAD framework (development artifacts)
 .bmad/
 docs/*
 !docs/reviews/
+
+# Test artifacts
+TESTING_TODO.md

@@ -12,17 +12,6 @@ import sys
 from pathlib import Path
 from typing import Optional
 import yaml
-from dotenv import load_dotenv
-
-# Load environment variables from .env file
-load_dotenv()
-
-try:
-    from openai import OpenAI
-except ImportError:
-    OpenAI = None
-
-import requests
 
 
 class LLMProvider:
@@ -37,7 +26,9 @@ class OpenRouterProvider(LLMProvider):
     """OpenRouter API provider using OpenAI-compatible interface."""
 
     def __init__(self, model: str, config: dict):
-        if OpenAI is None:
+        try:
+            from openai import OpenAI
+        except ImportError:
             raise ImportError("openai package not installed. Run: pip install openai")
 
         self.model = model
@@ -97,6 +88,8 @@ class OllamaProvider(LLMProvider):
     """Ollama local model provider."""
 
     def __init__(self, model: str, config: dict):
+        import requests  # Import here so it's optional for non-Ollama users
+        self._requests = requests
         self.model = model
         self.config = config
         self.base_url = config.get('base_url', 'http://localhost:11434')
@@ -104,7 +97,7 @@ class OllamaProvider(LLMProvider):
     def score_conversation(self, prompt: str, timeout: int = 120) -> Optional[str]:
         """Call Ollama API for LLM judge evaluation."""
         try:
-            response = requests.post(
+            response = self._requests.post(
                 f"{self.base_url}/api/chat",
                 json={
                     "model": self.model,
@@ -130,7 +123,7 @@ class OllamaProvider(LLMProvider):
             response.raise_for_status()
             return response.json().get('message', {}).get('content', '')
 
-        except requests.exceptions.RequestException as e:
+        except Exception as e:
             print(f"Ollama API error: {e}", file=sys.stderr)
             return None
 
@@ -149,12 +142,24 @@ def load_scoring_config(config_path: Optional[Path] = None) -> dict:
         return yaml.safe_load(f)
 
 
+def sync_config_to_env(config: dict) -> None:
+    """Set environment variables from scoring config for BAML and providers."""
+    os.environ['OPENROUTER_MODEL'] = config.get('model', 'x-ai/grok-code-fast-1')
+    openrouter_config = config.get('openrouter', {})
+    os.environ['OPENROUTER_BASE_URL'] = openrouter_config.get('base_url', 'https://openrouter.ai/api/v1')
+    os.environ['OPENROUTER_SITE_URL'] = openrouter_config.get('site_url', 'https://github.com/roach88/distiller')
+    os.environ['OPENROUTER_APP_NAME'] = openrouter_config.get('app_name', 'distiller')
+
+
 def create_llm_provider(config_path: Optional[Path] = None) -> Optional[LLMProvider]:
     """
     Create LLM provider based on configuration.
 
     Returns None if provider is set to 'none' (heuristic-only mode).
     """
+    from dotenv import load_dotenv
+    load_dotenv()
+
     config = load_scoring_config(config_path)
 
     provider_type = config.get('provider', 'none')

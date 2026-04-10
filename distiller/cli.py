@@ -25,46 +25,26 @@ from rich.panel import Panel
 from rich.table import Table
 from rich import box
 
+import distiller
+from distiller.paths import (
+    get_project_root as get_distiller_root,
+    get_db_path,
+    get_output_dir,
+    get_state_file,
+    get_config_path,
+)
+
 console = Console()
 
 
-# Paths
-def get_distiller_root() -> Path:
-    """Get the Distiller installation root."""
-    return Path(__file__).parent.parent
-
-
-def get_db_path() -> Path:
-    """Get the database path."""
-    env_path = os.environ.get("DISTILLER_DB_PATH")
-    if env_path:
-        return Path(env_path)
-    return get_distiller_root() / "data" / "raw_logs.db"
-
-
-def get_output_dir() -> Path:
-    """Get the output directory."""
-    return get_distiller_root() / "output"
-
-
-def get_state_file() -> Path:
-    """Get the pipeline state file."""
-    return get_output_dir() / ".distiller_state.json"
-
-
-def get_config_path() -> Path:
-    """Get the PII config path."""
-    return get_distiller_root() / "config" / "pii_patterns.yaml"
-
-
 # Helpers
-def format_size(bytes: int) -> str:
+def format_size(size_bytes: int) -> str:
     """Format bytes as human-readable size."""
     for unit in ['B', 'KB', 'MB', 'GB']:
-        if bytes < 1024:
-            return f"{bytes:.1f} {unit}"
-        bytes /= 1024
-    return f"{bytes:.1f} TB"
+        if size_bytes < 1024:
+            return f"{size_bytes:.1f} {unit}"
+        size_bytes /= 1024
+    return f"{size_bytes:.1f} TB"
 
 
 def format_ago(timestamp: float) -> str:
@@ -117,7 +97,7 @@ def check_ollama_running() -> bool:
         import requests
         response = requests.get("http://localhost:11434/api/tags", timeout=2)
         return response.status_code == 200
-    except:
+    except Exception:
         return False
 
 
@@ -138,44 +118,8 @@ def get_ollama_models() -> list[str]:
                 model_name = line.split()[0]
                 models.append(model_name)
         return models
-    except:
+    except Exception:
         return []
-
-
-def install_ollama() -> bool:
-    """Install Ollama. Returns True on success."""
-    import platform
-
-    console.print("   [dim]Installing Ollama...[/dim]")
-
-    if platform.system() == "Darwin":
-        # macOS - try brew first, fall back to curl
-        result = subprocess.run(
-            ["brew", "install", "ollama"],
-            capture_output=True
-        )
-        if result.returncode == 0:
-            return True
-
-        # Fall back to curl installer
-        result = subprocess.run(
-            ["curl", "-fsSL", "https://ollama.com/install.sh", "-o", "/tmp/ollama_install.sh"],
-            capture_output=True
-        )
-        if result.returncode == 0:
-            result = subprocess.run(["sh", "/tmp/ollama_install.sh"], capture_output=True)
-            return result.returncode == 0
-
-    elif platform.system() == "Linux":
-        result = subprocess.run(
-            ["curl", "-fsSL", "https://ollama.com/install.sh", "-o", "/tmp/ollama_install.sh"],
-            capture_output=True
-        )
-        if result.returncode == 0:
-            result = subprocess.run(["sh", "/tmp/ollama_install.sh"], capture_output=True)
-            return result.returncode == 0
-
-    return False
 
 
 def start_ollama() -> bool:
@@ -228,11 +172,12 @@ def ensure_ollama_ready(quiet: bool = False) -> bool:
     return True
 
 
-def run_pipeline(full: bool = False, llm_judge: bool = True,
-                 project: Optional[str] = None, min_score: float = 0.6,
-                 s3_bucket: Optional[str] = None, json_output: bool = False) -> int:
+def run_pipeline_cmd(full: bool = False, llm_judge: bool = True,
+                     project: Optional[str] = None, min_score: float = 0.6,
+                     s3_bucket: Optional[str] = None, json_output: bool = False) -> int:
     """Run the pipeline. Returns exit code."""
-    root = get_distiller_root()
+    from distiller.pipeline import run_pipeline as _run_pipeline
+    from scripts.storage import get_storage
 
     # If using LLM judge, ensure Ollama is ready
     if llm_judge:
@@ -243,44 +188,29 @@ def run_pipeline(full: bool = False, llm_judge: bool = True,
                 console.print()
             llm_judge = False
 
-    # Step 1: Backfill from Claude Code's cache
-    backfill_cmd = [
-        str(root / ".venv" / "bin" / "python"),
-        str(root / "scripts" / "ingest.py"),
-        "--backfill", str(Path.home() / ".claude")
-    ]
-    if project:
-        backfill_cmd.extend(["--project", project])
-
-    subprocess.run(backfill_cmd, capture_output=True, text=True)
-
-    # Step 2: Run pipeline
-    cmd = [str(root / ".venv" / "bin" / "python"), str(root / "pipeline.py")]
-
-    if not full:
-        cmd.append("--incremental")
-
-    if llm_judge:
-        cmd.append("--llm-judge")
-
-    if project:
-        cmd.extend(["--project", project])
-
-    if min_score != 0.6:
-        cmd.extend(["--min-score", str(min_score)])
-
+    # Set up storage adapter
+    storage = None
     if s3_bucket:
-        cmd.extend(["--s3-bucket", s3_bucket])
+        storage = get_storage("s3", bucket=s3_bucket, prefix="training-data")
 
-    if json_output:
-        cmd.append("--json")
-
-    result = subprocess.run(cmd, cwd=root)
-    return result.returncode
+    try:
+        _run_pipeline(
+            output_dir="output",
+            project_filter=project,
+            llm_judge=llm_judge,
+            min_score=min_score,
+            incremental=not full,
+            storage=storage,
+        )
+        return 0
+    except Exception as e:
+        if not json_output:
+            console.print(f"[red]Pipeline error: {e}[/red]")
+        return 1
 
 
 @click.group(invoke_without_command=True)
-@click.version_option(version="0.1.0", prog_name="distiller")
+@click.version_option(version=distiller.__version__, prog_name="distiller")
 @click.pass_context
 def cli(ctx):
     """Distiller - Extract training data from Claude Code sessions.
@@ -297,8 +227,8 @@ def cli(ctx):
 
 
 @cli.command()
-@click.option("--hour", type=int, default=3, help="Hour for weekly cron (0-23, default: 3am)")
-@click.option("--day", type=int, default=1, help="Day for weekly cron (1=Mon, 7=Sun, default: Monday)")
+@click.option("--hour", type=click.IntRange(0, 23), default=3, help="Hour for weekly cron (0-23, default: 3am)")
+@click.option("--day", type=click.IntRange(1, 7), default=1, help="Day for weekly cron (1=Mon, 7=Sun, default: Monday)")
 @click.option("--skip-cron", is_flag=True, help="Skip automatic cron setup")
 @click.option("--skip-ollama", is_flag=True, help="Skip Ollama setup (for local LLM scoring)")
 def init(hour: int, day: int, skip_cron: bool, skip_ollama: bool):
@@ -360,14 +290,14 @@ def init(hour: int, day: int, skip_cron: bool, skip_ollama: bool):
             console.print(f"   [dim]   Importing existing sessions...[/dim]")
 
             # Run initial backfill
-            backfill_cmd = [
-                str(root / ".venv" / "bin" / "python"),
-                str(root / "scripts" / "ingest.py"),
-                "--backfill", str(Path.home() / ".claude")
-            ]
-            result = subprocess.run(backfill_cmd, capture_output=True, text=True)
+            from scripts.ingest import ingest_backfill
+            try:
+                ingest_backfill(Path.home() / ".claude")
+                backfill_ok = True
+            except Exception:
+                backfill_ok = False
 
-            if result.returncode == 0:
+            if backfill_ok:
                 # Check what we imported
                 try:
                     conn = sqlite3.connect(db_path)
@@ -375,7 +305,7 @@ def init(hour: int, day: int, skip_cron: bool, skip_ollama: bool):
                     db_turns = conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0]
                     conn.close()
                     console.print(f"   [green]✓[/green] Imported: {db_sessions} sessions, {db_turns:,} turns")
-                except:
+                except Exception:
                     console.print(f"   [green]✓[/green] Import complete")
             else:
                 console.print(f"   [yellow]![/yellow] Import had issues (non-fatal)")
@@ -407,16 +337,10 @@ def init(hour: int, day: int, skip_cron: bool, skip_ollama: bool):
                     console.print(f"   [yellow]![/yellow] Could not start Ollama")
                     console.print(f"       Run manually: [cyan]ollama serve[/cyan]")
         else:
-            console.print(f"   [dim]   Ollama not found, installing...[/dim]")
-            if install_ollama():
-                console.print(f"   [green]✓[/green] Ollama installed")
-                if start_ollama():
-                    console.print(f"   [green]✓[/green] Ollama server started")
-                    ollama_ready = True
-            else:
-                console.print(f"   [yellow]![/yellow] Could not install Ollama")
-                console.print(f"       Install manually: [cyan]brew install ollama[/cyan]")
-                console.print(f"       Or visit: [cyan]https://ollama.com[/cyan]")
+            console.print(f"   [yellow]![/yellow] Ollama not installed")
+            console.print(f"       Install: [cyan]brew install ollama[/cyan] (macOS)")
+            console.print(f"       Or visit: [cyan]https://ollama.com[/cyan]")
+            console.print(f"       Or configure OpenRouter in config/scoring.yaml for cloud-based scoring.")
     console.print()
 
     # Step 4: LLM Scoring Configuration
@@ -523,7 +447,7 @@ def status():
 
             console.print(run_table)
             console.print()
-        except:
+        except Exception:
             pass
 
     # Output files
@@ -549,12 +473,12 @@ def status():
 
 
 @cli.command()
-@click.option("--no-llm-judge", is_flag=True, help="Skip LLM scoring, use heuristics only")
+@click.option("--llm-judge/--no-llm-judge", default=True, help="Use LLM scoring (default: enabled)")
 @click.option("--project", "-p", help="Filter to specific project")
 @click.option("--min-score", type=float, default=0.6, help="Minimum quality score (0-1)")
 @click.option("--s3-bucket", help="Upload output to S3 bucket")
 @click.option("--json", "json_output", is_flag=True, help="Output stats as JSON")
-def run(no_llm_judge: bool, project: Optional[str], min_score: float,
+def run(llm_judge: bool, project: Optional[str], min_score: float,
         s3_bucket: Optional[str], json_output: bool):
     """Run incremental extraction.
 
@@ -580,9 +504,9 @@ def run(no_llm_judge: bool, project: Optional[str], min_score: float,
         console.print("[dim]Importing new sessions and extracting training data...[/dim]")
         console.print()
 
-    exit_code = run_pipeline(
+    exit_code = run_pipeline_cmd(
         full=False,
-        llm_judge=not no_llm_judge,
+        llm_judge=llm_judge,
         project=project,
         min_score=min_score,
         s3_bucket=s3_bucket,
@@ -595,12 +519,12 @@ def run(no_llm_judge: bool, project: Optional[str], min_score: float,
 
 
 @cli.command()
-@click.option("--no-llm-judge", is_flag=True, help="Skip LLM scoring, use heuristics only")
+@click.option("--llm-judge/--no-llm-judge", default=True, help="Use LLM scoring (default: enabled)")
 @click.option("--project", "-p", help="Filter to specific project")
 @click.option("--min-score", type=float, default=0.6, help="Minimum quality score (0-1)")
 @click.option("--s3-bucket", help="Upload output to S3 bucket")
 @click.confirmation_option(prompt="This will reprocess ALL sessions. Continue?")
-def reprocess(no_llm_judge: bool, project: Optional[str], min_score: float,
+def reprocess(llm_judge: bool, project: Optional[str], min_score: float,
               s3_bucket: Optional[str]):
     """Full re-extraction of all sessions.
 
@@ -621,9 +545,9 @@ def reprocess(no_llm_judge: bool, project: Optional[str], min_score: float,
     console.print("[dim]This may take a while depending on how many sessions you have...[/dim]")
     console.print()
 
-    exit_code = run_pipeline(
+    exit_code = run_pipeline_cmd(
         full=True,
-        llm_judge=not no_llm_judge,
+        llm_judge=llm_judge,
         project=project,
         min_score=min_score,
         s3_bucket=s3_bucket,
@@ -676,8 +600,8 @@ def paths():
 
 
 @cli.command()
-@click.option("--hour", type=int, help="Hour to run (0-23)")
-@click.option("--day", type=int, help="Day of week (1=Monday, 7=Sunday)")
+@click.option("--hour", type=click.IntRange(0, 23), help="Hour to run (0-23)")
+@click.option("--day", type=click.IntRange(1, 7), help="Day of week (1=Monday, 7=Sunday)")
 @click.option("--remove", is_flag=True, help="Remove the scheduled cron job")
 def cron(hour: Optional[int], day: Optional[int], remove: bool):
     """View or update the weekly cron schedule.
@@ -762,7 +686,7 @@ def cron(hour: Optional[int], day: Optional[int], remove: bool):
                 console.print("[dim]   --day:  1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat, 7=Sun[/dim]")
                 console.print()
                 console.print("[dim]Remove with:[/dim] distiller cron --remove")
-            except:
+            except Exception:
                 console.print("   [yellow]![/yellow] Could not read schedule")
         else:
             console.print("   [dim]-[/dim] No cron job configured")
