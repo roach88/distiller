@@ -108,191 +108,146 @@ def run_pipeline(
     _original_umask = os.umask(0o177)  # Files created will be 0o600
 
     try:
-        return _run_pipeline_stages(
-            output_path=output_path,
-            sessions_path=sessions_path,
-            conversations_path=conversations_path,
-            cleaned_path=cleaned_path,
-            scored_path=scored_path,
-            chatml_path=chatml_path,
-            redaction_log_path=redaction_log_path,
-            config_path=config_path,
-            state_path=state_path,
-            state=state,
-            run_start=run_start,
-            project_filter=project_filter,
-            llm_judge=llm_judge,
+        # Stage 0: Ingest new sessions from Claude Code logs (incremental)
+        claude_dir = Path.home() / ".claude"
+        if claude_dir.exists():
+            print("Stage 0: Ingesting from Claude Code logs...")
+            if incremental and last_run_timestamp:
+                print(f"  (incremental: only files modified since {datetime.fromtimestamp(last_run_timestamp)})")
+            ingest_result = ingest_backfill(
+                claude_dir,
+                project_filter=project_filter,
+                verbose=False,
+                since_timestamp=last_run_timestamp,
+            )
+            new_sessions = ingest_result.sessions_processed
+            print(f"  -> {new_sessions} new sessions ingested, {ingest_result.sessions_skipped} skipped (existing)")
+
+            if incremental and new_sessions == 0:
+                print("\nNo new sessions to process.")
+                return {"status": "no_new_sessions"}
+
+        # Stage 1: Export from DB
+        print("Stage 1: Exporting sessions from database...")
+        db_path = get_db_path()
+        ingest_stats = export_sessions_from_db(db_path, sessions_path, project_filter)
+        print(f"  -> {ingest_stats['sessions_exported']} sessions, {ingest_stats['total_turns']} turns")
+
+        if ingest_stats['sessions_exported'] == 0:
+            print("\nNo sessions found.")
+            return {"status": "no_sessions"}
+
+        # Stage 2: Parse
+        print("Stage 2: Parsing conversations...")
+        parse_stats = parse_sessions(sessions_path, conversations_path)
+        print(f"  -> {parse_stats['conversations_parsed']} conversations")
+
+        # Stage 3: Clean PII
+        print("Stage 3: Cleaning PII...")
+        clean_stats = clean_conversations(conversations_path, cleaned_path, config_path, redaction_log_path)
+        print(f"  -> {clean_stats['total_redactions']} redactions, {clean_stats['total_replacements']} replacements")
+        if clean_stats.get('system_noise_stripped', 0) > 0:
+            print(f"  -> {clean_stats['system_noise_stripped']} system noise tags stripped")
+
+        # Stage 4: Score Quality
+        provider = None
+        if llm_judge:
+            try:
+                config = load_scoring_config()
+                sync_config_to_env(config)
+                provider = create_llm_provider()
+                score_method = f"heuristic + LLM judge ({config.get('provider')})"
+            except Exception as e:
+                print(f"  Warning: Could not load LLM provider: {e}")
+                print(f"  Falling back to heuristic-only scoring")
+                score_method = "heuristic (LLM provider failed)"
+        else:
+            score_method = "heuristic"
+
+        print(f"Stage 4: Scoring quality ({score_method})...")
+        score_stats = score_conversations(
+            cleaned_path,
+            scored_path,
+            provider=provider,
             min_score=min_score,
-            incremental=incremental,
-            last_run_timestamp=last_run_timestamp,
-            storage=storage,
-            output_prefix=output_prefix,
-            output_filename=output_filename,
-            tiered_export=tiered_export,
-            high_quality_threshold=high_quality_threshold,
-            good_quality_threshold=good_quality_threshold,
-            diverse_quality_threshold=diverse_quality_threshold,
+            verbose=True,
         )
+        print(f"  -> {score_stats['scored']} conversations scored, avg={score_stats.get('average_score', 'N/A')}")
+        if score_stats.get('filtered', 0) > 0:
+            print(f"  -> {score_stats['filtered']} filtered out (below {min_score} threshold)")
+
+        # Stage 5: Export to ChatML
+        print("Stage 5: Exporting to ChatML...")
+        if tiered_export:
+            export_stats = export_tiered_datasets(
+                input_path=scored_path,
+                output_dir=output_path,
+                output_prefix=output_prefix,
+                high_quality_threshold=high_quality_threshold,
+                good_quality_threshold=good_quality_threshold,
+                diverse_quality_threshold=diverse_quality_threshold,
+            )
+            print(f"  -> Created tiered datasets:")
+            for tier_name, tier_stats in export_stats["tiers"].items():
+                print(f"     - {tier_name}: {tier_stats['examples_output']} examples ({tier_stats['output_file']})")
+        else:
+            export_stats = export_to_chatml(scored_path, chatml_path)
+            print(f"  -> {export_stats['examples_output']} training examples, {export_stats['total_messages']} messages")
+
+        # Stage 6: Upload to storage (if S3 configured)
+        if tiered_export:
+            final_location = {}
+            if storage:
+                print("Stage 6: Uploading to storage...")
+                for tier_name, tier_stats in export_stats["tiers"].items():
+                    tier_file = Path(tier_stats["output_file"])
+                    if tier_file.exists():
+                        data = tier_file.read_bytes()
+                        s3_location = storage.save(tier_file.name, data)
+                        final_location[tier_name] = s3_location
+                        print(f"  -> Uploaded {tier_name}: {s3_location}")
+                        tier_file.unlink()
+            else:
+                for tier_name, tier_stats in export_stats["tiers"].items():
+                    final_location[tier_name] = tier_stats["output_file"]
+        else:
+            final_location = str(chatml_path)
+            if storage:
+                print("Stage 6: Uploading to storage...")
+                data = chatml_path.read_bytes()
+                final_location = storage.save(output_filename, data)
+                print(f"  -> Uploaded to: {final_location}")
+                chatml_path.unlink()
+
+        # Update state for incremental runs
+        state["last_run_timestamp"] = run_start
+        state["last_output"] = final_location
+        state["last_run"] = datetime.now().isoformat()
+        save_state(state_path, state)
+
+        # Print final output location(s)
+        if tiered_export:
+            print(f"\nDone! Tiered training datasets created:")
+            for tier_name, location in final_location.items():
+                print(f"  - {tier_name}: {location}")
+        else:
+            print(f"\nDone! Training data: {final_location}")
+
+        return {
+            "status": "success",
+            "ingest": ingest_stats,
+            "parse": parse_stats,
+            "clean_pii": clean_stats,
+            "score": score_stats,
+            "export": export_stats,
+            "output_file": final_location,
+            "machine_id": output_prefix,
+        }
     finally:
         os.umask(_original_umask)
-        # Clean up intermediate files even on crash
         for intermediate in intermediate_files:
             if intermediate.exists():
                 intermediate.unlink()
-
-
-def _run_pipeline_stages(
-    *,
-    output_path, sessions_path, conversations_path, cleaned_path,
-    scored_path, chatml_path, redaction_log_path, config_path,
-    state_path, state, run_start,
-    project_filter, llm_judge, min_score, incremental, last_run_timestamp,
-    storage, output_prefix, output_filename,
-    tiered_export, high_quality_threshold, good_quality_threshold, diverse_quality_threshold,
-) -> dict:
-    """Inner pipeline stages, wrapped by run_pipeline for cleanup safety."""
-
-    # Stage 0: Ingest new sessions from Claude Code logs (incremental)
-    claude_dir = Path.home() / ".claude"
-    if claude_dir.exists():
-        print("Stage 0: Ingesting from Claude Code logs...")
-        if incremental and last_run_timestamp:
-            print(f"  (incremental: only files modified since {datetime.fromtimestamp(last_run_timestamp)})")
-        ingest_result = ingest_backfill(
-            claude_dir,
-            project_filter=project_filter,
-            verbose=False,
-            since_timestamp=last_run_timestamp,
-        )
-        new_sessions = ingest_result.sessions_processed
-        print(f"  -> {new_sessions} new sessions ingested, {ingest_result.sessions_skipped} skipped (existing)")
-
-        if incremental and new_sessions == 0:
-            print("\nNo new sessions to process.")
-            return {"status": "no_new_sessions"}
-
-    # Stage 1: Export from DB
-    print("Stage 1: Exporting sessions from database...")
-    db_path = get_db_path()
-    ingest_stats = export_sessions_from_db(db_path, sessions_path, project_filter)
-    print(f"  -> {ingest_stats['sessions_exported']} sessions, {ingest_stats['total_turns']} turns")
-
-    if ingest_stats['sessions_exported'] == 0:
-        print("\nNo sessions found.")
-        return {"status": "no_sessions"}
-
-    # Stage 2: Parse
-    print("Stage 2: Parsing conversations...")
-    parse_stats = parse_sessions(sessions_path, conversations_path)
-    print(f"  -> {parse_stats['conversations_parsed']} conversations")
-
-    # Stage 3: Clean PII
-    print("Stage 3: Cleaning PII...")
-    clean_stats = clean_conversations(conversations_path, cleaned_path, config_path, redaction_log_path)
-    print(f"  -> {clean_stats['total_redactions']} redactions, {clean_stats['total_replacements']} replacements")
-    if clean_stats.get('system_noise_stripped', 0) > 0:
-        print(f"  -> {clean_stats['system_noise_stripped']} system noise tags stripped")
-
-    # Stage 4: Score Quality
-    # Load LLM provider from config if using LLM judge
-    provider = None
-    if llm_judge:
-        try:
-            config = load_scoring_config()
-            sync_config_to_env(config)
-            provider = create_llm_provider()
-            score_method = f"heuristic + LLM judge ({config.get('provider')})"
-        except Exception as e:
-            print(f"  Warning: Could not load LLM provider: {e}")
-            print(f"  Falling back to heuristic-only scoring")
-            score_method = "heuristic (LLM provider failed)"
-    else:
-        score_method = "heuristic"
-
-    print(f"Stage 4: Scoring quality ({score_method})...")
-    score_stats = score_conversations(
-        cleaned_path,
-        scored_path,
-        provider=provider,
-        min_score=min_score,
-        verbose=True,
-    )
-    print(f"  -> {score_stats['scored']} conversations scored, avg={score_stats.get('average_score', 'N/A')}")
-    if score_stats.get('filtered', 0) > 0:
-        print(f"  -> {score_stats['filtered']} filtered out (below {min_score} threshold)")
-
-    # Stage 5: Export to ChatML
-    print("Stage 5: Exporting to ChatML...")
-    if tiered_export:
-        # Create quality-tiered datasets
-        export_stats = export_tiered_datasets(
-            input_path=scored_path,
-            output_dir=output_path,
-            output_prefix=output_prefix,
-            high_quality_threshold=high_quality_threshold,
-            good_quality_threshold=good_quality_threshold,
-            diverse_quality_threshold=diverse_quality_threshold,
-        )
-        print(f"  -> Created tiered datasets:")
-        for tier_name, tier_stats in export_stats["tiers"].items():
-            print(f"     - {tier_name}: {tier_stats['examples_output']} examples ({tier_stats['output_file']})")
-    else:
-        # Single output file
-        export_stats = export_to_chatml(scored_path, chatml_path)
-        print(f"  -> {export_stats['examples_output']} training examples, {export_stats['total_messages']} messages")
-
-    # Stage 6: Upload to storage (if S3 configured)
-    if tiered_export:
-        final_location = {}
-        if storage:
-            print("Stage 6: Uploading to storage...")
-            for tier_name, tier_stats in export_stats["tiers"].items():
-                tier_file = Path(tier_stats["output_file"])
-                if tier_file.exists():
-                    data = tier_file.read_bytes()
-                    s3_location = storage.save(tier_file.name, data)
-                    final_location[tier_name] = s3_location
-                    print(f"  -> Uploaded {tier_name}: {s3_location}")
-                    # Remove local file after upload
-                    tier_file.unlink()
-        else:
-            # Local storage - collect file paths
-            for tier_name, tier_stats in export_stats["tiers"].items():
-                final_location[tier_name] = tier_stats["output_file"]
-    else:
-        final_location = str(chatml_path)
-        if storage:
-            print("Stage 6: Uploading to storage...")
-            data = chatml_path.read_bytes()
-            final_location = storage.save(output_filename, data)
-            print(f"  -> Uploaded to: {final_location}")
-            # Remove local file after upload
-            chatml_path.unlink()
-
-    # Update state for incremental runs
-    state["last_run_timestamp"] = run_start
-    state["last_output"] = final_location
-    state["last_run"] = datetime.now().isoformat()
-    save_state(state_path, state)
-
-    # Print final output location(s)
-    if tiered_export:
-        print(f"\nDone! Tiered training datasets created:")
-        for tier_name, location in final_location.items():
-            print(f"  - {tier_name}: {location}")
-    else:
-        print(f"\nDone! Training data: {final_location}")
-
-    return {
-        "status": "success",
-        "ingest": ingest_stats,
-        "parse": parse_stats,
-        "clean_pii": clean_stats,
-        "score": score_stats,
-        "export": export_stats,
-        "output_file": final_location,
-        "machine_id": output_prefix,
-    }
 
 
 if __name__ == "__main__":

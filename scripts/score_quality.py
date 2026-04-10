@@ -378,7 +378,7 @@ def _normalize_4key_overall(normalized: dict) -> dict:
     keys = ['task_completion', 'tool_use', 'response_quality', 'code_quality']
     values = [normalized[k] for k in keys if k in normalized]
     if values:
-        normalized['overall'] = sum(values) / 4.0
+        normalized['overall'] = sum(values) / len(values)
     return normalized
 
 
@@ -424,7 +424,7 @@ async def _score_with_llm_judge_inner(
 
     # Fallback: manual prompt + JSON parsing
     # Run synchronous provider call in executor to not block the event loop
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     prompt = JUDGE_PROMPT.format(conversation=formatted)
     response = await loop.run_in_executor(None, lambda: call_llm_provider(prompt, provider=provider))
     if not response:

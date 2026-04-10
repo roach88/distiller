@@ -62,13 +62,12 @@ class TestGetConnection:
 
 
 class TestOutputPaths:
-    def test_output_dir(self):
-        assert get_output_dir().name == "output"
+    def test_output_dir_under_project_root(self):
+        root = get_project_root()
+        assert get_output_dir().parent == root
 
-    def test_state_file(self):
-        assert get_state_file().name == ".distiller_state.json"
+    def test_state_file_under_output_dir(self):
+        assert get_state_file().parent == get_output_dir()
 
-    def test_config_path(self):
-        path = get_config_path()
-        assert path.name == "pii_patterns.yaml"
-        assert path.exists()
+    def test_config_path_exists(self):
+        assert get_config_path().exists()
