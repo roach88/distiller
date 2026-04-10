@@ -62,4 +62,5 @@ logs/
 
 # BMAD framework (development artifacts)
 .bmad/
-docs/
+docs/*
+!docs/reviews/
