@@ -4,7 +4,7 @@ Extract training data from your Claude Code sessions.
 
 ## The Problem
 
-Every time you use Claude Code, you generate valuable training signal:
+Every time you use Claude Code or any other coding agent locally, you generate valuable training signal:
 
 - **Task completions** — Real problems solved in real codebases
 - **Corrections** — When you guide Claude back on track, that's gold
