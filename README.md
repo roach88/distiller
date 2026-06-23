@@ -1,6 +1,6 @@
 # Distiller
 
-Extract training data from your Claude Code sessions.
+Extract training data from your agent coding sessions.
 
 ## The Problem
 
